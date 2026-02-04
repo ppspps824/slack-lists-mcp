@@ -32,7 +32,14 @@ class FieldData(BaseModel):
 class CellData(BaseModel):
     """Cell data for updating list items."""
 
-    row_id: str = Field(description="The item/row ID to update")
+    row_id: str | None = Field(
+        default=None,
+        description="The item/row ID to update (required for updates)",
+    )
+    row_id_to_create: bool | None = Field(
+        default=None,
+        description="Set to true to create a new row instead of updating",
+    )
     column_id: str = Field(description="The column ID")
     # Dynamic field based on column type (same as FieldData)
     rich_text: list[dict[str, Any]] | None = Field(
@@ -126,15 +133,26 @@ class ListItemsRequest(BaseModel):
 class CreateListRequest(BaseModel):
     """Request model for creating a new list."""
 
-    name: str = Field(description="Name of the list")
-    channel_id: str = Field(description="Channel ID where the list will be created")
+    name: str | None = Field(default=None, description="Name of the list")
     description: str | None = Field(
         default=None,
         description="Optional description of the list",
     )
-    is_private: bool = Field(
-        default=False,
-        description="Whether the list should be private",
+    todo_mode: bool | None = Field(
+        default=None,
+        description="When True, creates with Completed, Assignee, Due Date columns",
+    )
+    schema: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Column definitions for custom list structure",
+    )
+    copy_from_list_id: str | None = Field(
+        default=None,
+        description="ID of an existing list to duplicate",
+    )
+    include_copied_list_records: bool | None = Field(
+        default=None,
+        description="Include records when copying from another list",
     )
 
 
