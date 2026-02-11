@@ -32,7 +32,7 @@ slack_client = SlackListsClient()
 @mcp.tool
 async def add_list_item(
     initial_fields: Annotated[
-        list[dict[str, Any]],
+        list[dict[str, Any]] | None,
         Field(
             description=(
                 "List of field dictionaries. Each field MUST have "
@@ -41,14 +41,37 @@ async def add_list_item(
                 "'user' (list of user IDs), "
                 "'date' (list of date strings), "
                 "'select' (list of option IDs), "
-                "'checkbox' (boolean), 'number' (list of numbers), etc. "
+                "'checkbox' (boolean), 'number' (list of numbers), "
+                "'message' (Slack permalink URL string or "
+                "{'channel_id': 'C...', 'ts': '123.456'} object - "
+                "auto-converted to URL), etc. "
                 "Use get_list_structure to find correct column IDs. "
                 "Example: [{'column_id': 'Col123', 'text': 'Task name'}, "
-                "{'column_id': 'Col456', 'user': ['U123456']}]"
+                "{'column_id': 'Col456', 'user': ['U123456']}, "
+                "{'column_id': 'Col789', 'message': "
+                "['https://team.slack.com/archives/C123/p1234567890']}]. "
+                "Can be omitted when using duplicated_item_id."
             ),
-            min_length=1,
         ),
-    ],
+    ] = None,
+    duplicated_item_id: Annotated[
+        str | None,
+        Field(
+            description=(
+                "ID of an existing item to duplicate. When provided, creates a "
+                "copy of the specified item. initial_fields can be omitted."
+            ),
+        ),
+    ] = None,
+    parent_item_id: Annotated[
+        str | None,
+        Field(
+            description=(
+                "ID of a parent item to create a subtask under. When provided, "
+                "the new item becomes a subtask of the specified parent."
+            ),
+        ),
+    ] = None,
     list_id: str | None = None,
     ctx: Context = None,
 ) -> dict[str, Any]:
@@ -60,6 +83,9 @@ async def add_list_item(
         initial_fields: List of field dictionaries. Each field needs:
                        - column_id: The column ID (get from get_list_structure)
                        - Value in appropriate format (text, rich_text, user, date, select, checkbox, etc.)
+                       Can be omitted when using duplicated_item_id.
+        duplicated_item_id: ID of an existing item to duplicate. Creates a copy of the item.
+        parent_item_id: ID of a parent item to create a subtask under.
         list_id: The ID of the list (optional, uses DEFAULT_LIST_ID env var if not provided)
                  When DEFAULT_LIST_ID is set, you can omit this parameter entirely
         ctx: FastMCP context (automatically injected)
@@ -68,14 +94,17 @@ async def add_list_item(
         The created item or error information
 
     Example:
-        # First get the list structure
-        structure = await get_list_structure()
-
-        # Then use the correct column IDs
+        # Create new item with fields
         initial_fields = [
             {"column_id": "Col08N4PWM7PZ", "text": "Task name"},
             {"column_id": "Col08NWP011DF", "user": ["U123456"]}
         ]
+
+        # Or duplicate an existing item
+        duplicated_item_id = "Rec12345678"
+
+        # Or create a subtask under a parent
+        parent_item_id = "Rec87654321"
 
     """
     try:
@@ -88,14 +117,28 @@ async def add_list_item(
                     "error": "list_id is required. Either provide it as parameter or set DEFAULT_LIST_ID environment variable.",
                 }
 
+        # Validate that either initial_fields or duplicated_item_id is provided
+        if not initial_fields and not duplicated_item_id:
+            return {
+                "success": False,
+                "error": "Either initial_fields or duplicated_item_id must be provided",
+            }
+
         if ctx:
-            await ctx.info(
-                f"Adding item to list {list_id} with {len(initial_fields)} fields",
-            )
+            if duplicated_item_id:
+                await ctx.info(f"Duplicating item {duplicated_item_id} in list {list_id}")
+            elif parent_item_id:
+                await ctx.info(f"Creating subtask under {parent_item_id} in list {list_id}")
+            else:
+                await ctx.info(
+                    f"Adding item to list {list_id} with {len(initial_fields or [])} fields",
+                )
 
         result = await slack_client.add_item(
             list_id=list_id,
             initial_fields=initial_fields,
+            duplicated_item_id=duplicated_item_id,
+            parent_item_id=parent_item_id,
         )
 
         if ctx:
@@ -123,16 +166,20 @@ async def update_list_item(
         list[dict[str, Any]],
         Field(
             description=(
-                "List of cell dictionaries. Each cell MUST have "
-                "'row_id', 'column_id', and a value field. "
+                "List of cell dictionaries. Each cell MUST have either "
+                "'row_id' (to update existing) OR 'row_id_to_create: true' (to create new), "
+                "plus 'column_id' and a value field. "
                 "Supported value fields: 'text' (string), "
                 "'user' (list of user IDs), "
                 "'date' (list of date strings), "
                 "'select' (list of option IDs), "
-                "'checkbox' (boolean), 'number' (list of numbers), etc. "
+                "'checkbox' (boolean), 'number' (list of numbers), "
+                "'message' (Slack permalink URL string or "
+                "{'channel_id': 'C...', 'ts': '123.456'} object - "
+                "auto-converted to URL), etc. "
                 "Use get_list_structure to find correct column IDs. "
-                "Example: [{'row_id': 'Rec123', "
-                "'column_id': 'Col123', 'text': 'Updated name'}]"
+                "Example update: [{'row_id': 'Rec123', 'column_id': 'Col123', 'text': 'Updated name'}]. "
+                "Example create: [{'row_id_to_create': true, 'column_id': 'Col123', 'text': 'New item'}]"
             ),
             min_length=1,
         ),
@@ -140,13 +187,14 @@ async def update_list_item(
     list_id: str | None = None,
     ctx: Context = None,
 ) -> dict[str, Any]:
-    """Update items in a Slack list.
+    """Update items in a Slack list, or create new items via row_id_to_create.
 
     Use get_list_structure first to understand the column IDs and types.
 
     Args:
         cells: List of cell dictionaries. Each cell needs:
-               - row_id: The item ID to update
+               - row_id: The item ID to update (for existing items)
+               - OR row_id_to_create: true (to create a new item)
                - column_id: The column ID
                - Value in appropriate format (rich_text, user, date, select, checkbox, etc.)
         list_id: The ID of the list (optional, uses DEFAULT_LIST_ID env var if not provided)
@@ -156,6 +204,12 @@ async def update_list_item(
     Returns:
         Success status or error information
 
+    Example:
+        # Update existing item
+        cells = [{"row_id": "Rec123", "column_id": "Col456", "text": "Updated value"}]
+
+        # Create new item via update endpoint
+        cells = [{"row_id_to_create": true, "column_id": "Col456", "text": "New item"}]
 
     """
     try:
@@ -240,6 +294,70 @@ async def delete_list_item(
         logger.error(f"Error deleting list item: {e}")
         if ctx:
             await ctx.error(f"Failed to delete item: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
+@mcp.tool
+async def delete_list_items(
+    item_ids: Annotated[
+        list[str],
+        Field(
+            description="List of item IDs to delete",
+            min_length=1,
+        ),
+    ],
+    list_id: str | None = None,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Delete multiple items from a Slack list.
+
+    More efficient than calling delete_list_item multiple times.
+
+    Args:
+        item_ids: List of item IDs to delete
+        list_id: The ID of the list containing the items (optional, uses DEFAULT_LIST_ID env var if not provided)
+        ctx: FastMCP context (automatically injected)
+
+    Returns:
+        Deletion confirmation with count or error information
+
+    """
+    try:
+        # Use default list ID from environment if not provided
+        if list_id is None:
+            list_id = settings.default_list_id
+            if list_id is None:
+                return {
+                    "success": False,
+                    "error": "list_id is required. Either provide it as parameter or set DEFAULT_LIST_ID environment variable.",
+                }
+
+        if ctx:
+            await ctx.info(f"Deleting {len(item_ids)} items from list {list_id}")
+
+        result = await slack_client.delete_items(
+            list_id=list_id,
+            item_ids=item_ids,
+        )
+
+        if ctx:
+            await ctx.info(f"Successfully deleted {len(item_ids)} items")
+
+        return {
+            "success": True,
+            "deleted": True,
+            "count": len(item_ids),
+            "item_ids": item_ids,
+            "list_id": list_id,
+        }
+
+    except Exception as e:
+        logger.error(f"Error deleting list items: {e}")
+        if ctx:
+            await ctx.error(f"Failed to delete items: {e!s}")
         return {
             "success": False,
             "error": str(e),
@@ -538,6 +656,582 @@ async def get_list_structure(
         }
 
 
+@mcp.tool
+async def create_list(
+    name: Annotated[
+        str | None,
+        Field(description="Name of the list to create"),
+    ] = None,
+    description: Annotated[
+        str | None,
+        Field(description="Optional description for the list"),
+    ] = None,
+    todo_mode: Annotated[
+        bool | None,
+        Field(
+            description=(
+                "When True, creates list with Completed, Assignee, and Due Date "
+                "columns for task tracking"
+            ),
+        ),
+    ] = None,
+    schema: Annotated[
+        list[dict[str, Any]] | None,
+        Field(
+            description=(
+                "Column definitions for the list. Each column should have: "
+                "key (string), name (string), type (text/number/select/date/user/checkbox/etc.), "
+                "is_primary_column (optional bool), options (optional dict for select choices, etc.). "
+                "Example: [{'key': 'task', 'name': 'Task', 'type': 'text', 'is_primary_column': True}]"
+            ),
+        ),
+    ] = None,
+    copy_from_list_id: Annotated[
+        str | None,
+        Field(description="ID of an existing list to duplicate"),
+    ] = None,
+    include_copied_list_records: Annotated[
+        bool | None,
+        Field(description="When True and copying, includes records from the source list"),
+    ] = None,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Create a new Slack list.
+
+    Args:
+        name: Name of the list to create
+        description: Optional description for the list
+        todo_mode: When True, creates with Completed, Assignee, Due Date columns
+        schema: Column definitions for custom list structure
+        copy_from_list_id: ID of list to duplicate
+        include_copied_list_records: Include records when copying
+        ctx: FastMCP context (automatically injected)
+
+    Returns:
+        The created list data or error information
+
+    Example:
+        # Simple todo list
+        create_list(name="My Tasks", todo_mode=True)
+
+        # Custom schema
+        create_list(
+            name="Projects",
+            schema=[
+                {"key": "name", "name": "Name", "type": "text", "is_primary_column": True},
+                {"key": "status", "name": "Status", "type": "select"}
+            ]
+        )
+
+        # Duplicate existing list
+        create_list(copy_from_list_id="F1234567890", include_copied_list_records=True)
+
+    """
+    try:
+        if ctx:
+            if copy_from_list_id:
+                await ctx.info(f"Duplicating list {copy_from_list_id}")
+            else:
+                await ctx.info(f"Creating list '{name or 'Unnamed'}'")
+
+        result = await slack_client.create_list(
+            name=name,
+            description=description,
+            todo_mode=todo_mode,
+            schema=schema,
+            copy_from_list_id=copy_from_list_id,
+            include_copied_list_records=include_copied_list_records,
+        )
+
+        if ctx:
+            await ctx.info(f"Successfully created list: {result.get('id', 'unknown')}")
+
+        return {
+            "success": True,
+            "list": result,
+        }
+
+    except Exception as e:
+        logger.error(f"Error creating list: {e}")
+        if ctx:
+            await ctx.error(f"Failed to create list: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
+@mcp.tool
+async def update_list(
+    list_id: Annotated[
+        str,
+        Field(description="The ID of the list to update"),
+    ],
+    name: Annotated[
+        str | None,
+        Field(description="New name for the list"),
+    ] = None,
+    description: Annotated[
+        str | None,
+        Field(description="New description for the list"),
+    ] = None,
+    todo_mode: Annotated[
+        bool | None,
+        Field(
+            description="Enable/disable todo mode. When enabled, adds Completed, Assignee, and Due date columns.",
+        ),
+    ] = None,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Update a Slack list's properties.
+
+    Args:
+        list_id: The ID of the list to update
+        name: New name for the list
+        description: New description for the list
+        todo_mode: Enable/disable todo mode
+        ctx: FastMCP context (automatically injected)
+
+    Returns:
+        Success status or error information
+
+    """
+    try:
+        if name is None and description is None and todo_mode is None:
+            return {
+                "success": False,
+                "error": "At least one of name, description, or todo_mode must be provided",
+            }
+
+        if ctx:
+            await ctx.info(f"Updating list {list_id}")
+
+        result = await slack_client.update_list(
+            list_id=list_id,
+            name=name,
+            description=description,
+            todo_mode=todo_mode,
+        )
+
+        if ctx:
+            await ctx.info(f"Successfully updated list {list_id}")
+
+        return {
+            "success": True,
+            "list_id": list_id,
+        }
+
+    except Exception as e:
+        logger.error(f"Error updating list: {e}")
+        if ctx:
+            await ctx.error(f"Failed to update list: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
+@mcp.tool
+async def delete_list(
+    list_id: Annotated[
+        str,
+        Field(description="The ID of the list to delete"),
+    ],
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Delete an entire Slack list.
+
+    WARNING: This permanently deletes the list and all its items.
+    This action cannot be undone.
+
+    Args:
+        list_id: The ID of the list to delete
+        ctx: FastMCP context (automatically injected)
+
+    Returns:
+        Deletion confirmation or error information
+
+    """
+    try:
+        if ctx:
+            await ctx.warning(f"Deleting list {list_id} - this cannot be undone!")
+
+        result = await slack_client.delete_list(list_id=list_id)
+
+        if ctx:
+            await ctx.info(f"Successfully deleted list {list_id}")
+
+        return {
+            "success": True,
+            "deleted": True,
+            "list_id": list_id,
+        }
+
+    except Exception as e:
+        logger.error(f"Error deleting list: {e}")
+        if ctx:
+            await ctx.error(f"Failed to delete list: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
+@mcp.tool
+async def set_list_access(
+    list_id: Annotated[
+        str,
+        Field(description="The ID of the list to set access for"),
+    ],
+    access_level: Annotated[
+        str,
+        Field(
+            description="Permission level: 'read' (view only), 'write' (view and edit), or 'owner' (full control, users only)",
+        ),
+    ],
+    user_ids: Annotated[
+        list[str] | None,
+        Field(description="List of user IDs to grant access (cannot use with channel_ids)"),
+    ] = None,
+    channel_ids: Annotated[
+        list[str] | None,
+        Field(description="List of channel IDs to grant access (cannot use with user_ids)"),
+    ] = None,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Set access level for users or channels on a Slack list.
+
+    Args:
+        list_id: The ID of the list
+        access_level: Permission level - 'read', 'write', or 'owner'
+        user_ids: User IDs to grant access (mutually exclusive with channel_ids)
+        channel_ids: Channel IDs to grant access (mutually exclusive with user_ids)
+        ctx: FastMCP context (automatically injected)
+
+    Returns:
+        Success status or error information
+
+    Note:
+        - Cannot specify both user_ids and channel_ids
+        - 'owner' access only works with user_ids
+
+    Example:
+        # Grant read access to users
+        set_list_access(list_id="F123", access_level="read", user_ids=["U123", "U456"])
+
+        # Grant write access to a channel
+        set_list_access(list_id="F123", access_level="write", channel_ids=["C123"])
+
+    """
+    try:
+        if ctx:
+            target = f"{len(user_ids)} users" if user_ids else f"{len(channel_ids)} channels"
+            await ctx.info(f"Setting {access_level} access for {target} on list {list_id}")
+
+        result = await slack_client.set_access(
+            list_id=list_id,
+            access_level=access_level,
+            user_ids=user_ids,
+            channel_ids=channel_ids,
+        )
+
+        if ctx:
+            await ctx.info(f"Successfully set access on list {list_id}")
+
+        return {
+            "success": True,
+            "list_id": list_id,
+            "access_level": access_level,
+        }
+
+    except Exception as e:
+        logger.error(f"Error setting list access: {e}")
+        if ctx:
+            await ctx.error(f"Failed to set access: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
+@mcp.tool
+async def delete_list_access(
+    list_id: Annotated[
+        str,
+        Field(description="The ID of the list to revoke access from"),
+    ],
+    user_ids: Annotated[
+        list[str] | None,
+        Field(description="List of user IDs to revoke access (cannot use with channel_ids)"),
+    ] = None,
+    channel_ids: Annotated[
+        list[str] | None,
+        Field(description="List of channel IDs to revoke access (cannot use with user_ids)"),
+    ] = None,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Revoke access for users or channels from a Slack list.
+
+    Args:
+        list_id: The ID of the list
+        user_ids: User IDs to revoke access (mutually exclusive with channel_ids)
+        channel_ids: Channel IDs to revoke access (mutually exclusive with user_ids)
+        ctx: FastMCP context (automatically injected)
+
+    Returns:
+        Success status or error information
+
+    Note:
+        Cannot specify both user_ids and channel_ids in the same call.
+
+    Example:
+        # Revoke access from users
+        delete_list_access(list_id="F123", user_ids=["U123", "U456"])
+
+        # Revoke access from a channel
+        delete_list_access(list_id="F123", channel_ids=["C123"])
+
+    """
+    try:
+        if ctx:
+            target = f"{len(user_ids)} users" if user_ids else f"{len(channel_ids)} channels"
+            await ctx.info(f"Revoking access for {target} from list {list_id}")
+
+        result = await slack_client.delete_access(
+            list_id=list_id,
+            user_ids=user_ids,
+            channel_ids=channel_ids,
+        )
+
+        if ctx:
+            await ctx.info(f"Successfully revoked access from list {list_id}")
+
+        return {
+            "success": True,
+            "list_id": list_id,
+        }
+
+    except Exception as e:
+        logger.error(f"Error deleting list access: {e}")
+        if ctx:
+            await ctx.error(f"Failed to delete access: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
+@mcp.tool
+async def start_list_export(
+    list_id: Annotated[
+        str,
+        Field(description="The ID of the list to export"),
+    ],
+    include_archived: Annotated[
+        bool,
+        Field(description="Whether to include archived items in the export"),
+    ] = False,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Start an async export job for a Slack list.
+
+    This initiates an export job that runs asynchronously. After calling this,
+    use get_list_export_url with the returned job_id to retrieve the download URL.
+
+    Args:
+        list_id: The ID of the list to export
+        include_archived: Include archived items in export (default: False)
+        ctx: FastMCP context (automatically injected)
+
+    Returns:
+        Job information including job_id for polling
+
+    Example:
+        # Start export
+        result = start_list_export(list_id="F123")
+        job_id = result["job_id"]
+
+        # Then poll for completion
+        export = get_list_export_url(list_id="F123", job_id=job_id)
+
+    """
+    try:
+        if ctx:
+            await ctx.info(f"Starting export for list {list_id}")
+
+        result = await slack_client.start_export(
+            list_id=list_id,
+            include_archived=include_archived,
+        )
+
+        if ctx:
+            await ctx.info(f"Export job started: {result.get('job_id')}")
+
+        return {
+            "success": True,
+            "job_id": result.get("job_id"),
+            "list_id": list_id,
+            "status": "started",
+            "hint": "Use get_list_export_url with job_id to get the download URL",
+        }
+
+    except Exception as e:
+        logger.error(f"Error starting list export: {e}")
+        if ctx:
+            await ctx.error(f"Failed to start export: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
+@mcp.tool
+async def get_list_export_url(
+    list_id: Annotated[
+        str,
+        Field(description="The ID of the list"),
+    ],
+    job_id: Annotated[
+        str,
+        Field(description="The job ID from start_list_export"),
+    ],
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Get the download URL for a completed list export job.
+
+    Args:
+        list_id: The ID of the list
+        job_id: The job ID returned from start_list_export
+        ctx: FastMCP context (automatically injected)
+
+    Returns:
+        Download URL if ready, or processing status
+
+    Note:
+        If the job is still processing, retry after a short delay (e.g., 2-5 seconds).
+
+    Example:
+        result = get_list_export_url(list_id="F123", job_id="LeF123...")
+        if result["status"] == "completed":
+            download_url = result["download_url"]
+
+    """
+    try:
+        if ctx:
+            await ctx.info(f"Getting export URL for job {job_id}")
+
+        result = await slack_client.get_export_url(
+            list_id=list_id,
+            job_id=job_id,
+        )
+
+        if ctx:
+            await ctx.info(f"Export status: {result.get('status')}")
+
+        return {
+            "success": True,
+            "download_url": result.get("download_url"),
+            "job_id": job_id,
+            "list_id": list_id,
+            "status": result.get("status"),
+        }
+
+    except Exception as e:
+        logger.error(f"Error getting export URL: {e}")
+        if ctx:
+            await ctx.error(f"Failed to get export URL: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
+@mcp.tool
+async def wait_for_export(
+    list_id: Annotated[
+        str,
+        Field(description="The ID of the list"),
+    ],
+    job_id: Annotated[
+        str,
+        Field(description="The job ID from start_list_export"),
+    ],
+    timeout: Annotated[
+        int,
+        Field(
+            description="Maximum time to wait in seconds (default: 60)",
+            ge=1,
+            le=300,
+        ),
+    ] = 60,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Wait for an export job to complete and return the download URL.
+
+    This tool polls the export status until it's ready or times out.
+    Use this instead of manually polling get_list_export_url.
+
+    Args:
+        list_id: The ID of the list
+        job_id: The job ID from start_list_export
+        timeout: Maximum time to wait in seconds (default: 60, max: 300)
+        ctx: FastMCP context (automatically injected)
+
+    Returns:
+        Export result with download_url if successful
+
+    Example:
+        # Start export
+        start_result = start_list_export(list_id="F123")
+        job_id = start_result["job_id"]
+
+        # Wait for completion (blocks until ready)
+        export = wait_for_export(list_id="F123", job_id=job_id, timeout=120)
+        download_url = export["download_url"]
+
+    """
+    try:
+        if ctx:
+            await ctx.info(f"Waiting for export job {job_id} to complete...")
+
+        result = await slack_client.wait_for_export(
+            list_id=list_id,
+            job_id=job_id,
+            timeout=timeout,
+        )
+
+        if ctx:
+            await ctx.info(f"Export completed: {result.get('download_url')}")
+
+        return {
+            "success": True,
+            "download_url": result.get("download_url"),
+            "job_id": job_id,
+            "list_id": list_id,
+            "status": "completed",
+        }
+
+    except TimeoutError as e:
+        logger.warning(f"Export timeout: {e}")
+        if ctx:
+            await ctx.warning(f"Export timed out: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+            "status": "timeout",
+            "job_id": job_id,
+            "list_id": list_id,
+        }
+    except Exception as e:
+        logger.error(f"Error waiting for export: {e}")
+        if ctx:
+            await ctx.error(f"Failed to wait for export: {e!s}")
+        return {
+            "success": False,
+            "error": str(e),
+        }
+
+
 # Add a resource to show server information
 @mcp.resource("resource://server/info")
 def get_server_info() -> dict[str, Any]:
@@ -554,10 +1248,19 @@ def get_server_info() -> dict[str, Any]:
             "add_list_item",
             "update_list_item",
             "delete_list_item",
+            "delete_list_items",
             "get_list_item",
             "list_items",
             "get_list_info",
             "get_list_structure",
+            "create_list",
+            "update_list",
+            "delete_list",
+            "set_list_access",
+            "delete_list_access",
+            "start_list_export",
+            "get_list_export_url",
+            "wait_for_export",
         ],
     }
 
